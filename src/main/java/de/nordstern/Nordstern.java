@@ -1,6 +1,14 @@
 package de.nordstern;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+import net.minecraft.client.KeyMapping;
+import org.lwjgl.glfw.GLFW;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
@@ -23,10 +31,41 @@ public class Nordstern implements ClientModInitializer {
     private static final String[] PFEILE = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
 
     private final Wegpunkte wegpunkte = new Wegpunkte();
+    private Einstellungen e;
+    private String wartend = "";
+    private long wartendSeit;
 
     @Override
     public void onInitializeClient() {
         wegpunkte.laden();
+        e = Einstellungen.laden();
+
+        KeyMapping taste = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+            "key.nordstern.menue", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J, KeyMapping.Category.MISC));
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (taste.consumeClick()) mc.gui.setScreen(new Menue(e));
+        });
+
+        ClientSendMessageEvents.ALLOW_COMMAND.register(this::befehlErlaubt);
+
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> {
+            dispatcher.register(ClientCommands.literal("todo")
+                .then(ClientCommands.literal("add")
+                    .then(ClientCommands.argument("text", StringArgumentType.greedyString())
+                        .executes(c -> {
+                            e.aufgaben.add(StringArgumentType.getString(c, "text"));
+                            e.sichern();
+                            c.getSource().sendFeedback(Component.literal("To-do gespeichert."));
+                            return 1;
+                        })))
+                .then(ClientCommands.literal("done")
+                    .executes(c -> {
+                        if (!e.aufgaben.isEmpty()) e.aufgaben.remove(0);
+                        e.sichern();
+                        c.getSource().sendFeedback(Component.literal("Oberstes To-do entfernt."));
+                        return 1;
+                    })));
+        });
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("nordstern", "hud"), this::zeichnen);
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) ->
@@ -37,6 +76,24 @@ public class Nordstern implements ClientModInitializer {
                 .then(ClientCommands.literal("del")
                     .then(ClientCommands.argument("name", StringArgumentType.word())
                         .executes(c -> loeschen(c.getSource(), StringArgumentType.getString(c, "name")))))));
+    }
+
+    /** Fragt bei /pay und /ah sell nach: derselbe Befehl muss innerhalb von 10 s nochmal kommen. */
+    private boolean befehlErlaubt(String befehl) {
+        String k = befehl.toLowerCase(java.util.Locale.ROOT).trim();
+        boolean schuetzen = (e.payschutz && k.startsWith("pay ")) || (e.ahschutz && k.startsWith("ah sell "));
+        if (!schuetzen) return true;
+        long jetzt = System.currentTimeMillis();
+        if (k.equals(wartend) && jetzt - wartendSeit < 10_000) {
+            wartend = "";
+            return true;
+        }
+        wartend = k;
+        wartendSeit = jetzt;
+        LocalPlayer p = Minecraft.getInstance().player;
+        if (p != null) p.sendSystemMessage(Component.literal(
+            "§e[Nordstern] Sicher? /" + befehl + " §7Zum Bestätigen innerhalb von 10 s nochmal senden."));
+        return false;
     }
 
     /** Server und Dimension, damit Wegpunkte nicht durcheinandergeraten. */
@@ -63,31 +120,52 @@ public class Nordstern implements ClientModInitializer {
         return 1;
     }
 
+    private int zeile(GuiGraphicsExtractor g, Minecraft mc, int y, String text, int farbe) {
+        g.text(mc.font, text, 5, y, farbe);
+        return y + 11;
+    }
+
+    private int warnung(GuiGraphicsExtractor g, Minecraft mc, int y, String name, ItemStack s) {
+        if (!s.isDamageableItem()) return y;
+        int prozent = 100 * (s.getMaxDamage() - s.getDamageValue()) / s.getMaxDamage();
+        return prozent <= 15 ? zeile(g, mc, y, name + " fast kaputt: " + prozent + " %", ROT) : y;
+    }
+
     private void zeichnen(GuiGraphicsExtractor g, DeltaTracker delta) {
         Minecraft mc = Minecraft.getInstance();
         LocalPlayer p = mc.player;
         if (p == null || mc.level == null) return;
 
         int y = 5;
-        int totems = 0;
-        for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
-            ItemStack s = p.getInventory().getItem(i);
-            if (s.is(Items.TOTEM_OF_UNDYING)) totems += s.getCount();
+        if (e.fadenkreuz) {
+            int mx = g.guiWidth() / 2;
+            int my = g.guiHeight() / 2;
+            g.fill(mx - 1, my - 1, mx + 1, my + 1, ROT);
         }
-        g.text(mc.font, "Totems: " + totems, 5, y, totems == 0 ? ROT : WEISS);
-        y += 11;
-
-        EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
-        String[] namen = {"Helm", "Brustplatte", "Hose", "Schuhe"};
-        for (int i = 0; i < slots.length; i++) {
-            ItemStack s = p.getItemBySlot(slots[i]);
-            if (!s.isDamageableItem()) continue;
-            int prozent = 100 * (s.getMaxDamage() - s.getDamageValue()) / s.getMaxDamage();
-            if (prozent <= 15) {
-                g.text(mc.font, namen[i] + " fast kaputt: " + prozent + " %", 5, y, ROT);
-                y += 11;
+        if (e.fps) y = zeile(g, mc, y, "FPS: " + mc.getFps(), WEISS);
+        if (e.uhr) y = zeile(g, mc, y, "Uhr: " + LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")), WEISS);
+        if (e.koordinaten) y = zeile(g, mc, y, "XYZ: " + p.getBlockX() + " " + p.getBlockY() + " " + p.getBlockZ()
+            + " (" + p.getDirection().getName() + ")", WEISS);
+        if (e.totems) {
+            int totems = 0;
+            for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
+                ItemStack s = p.getInventory().getItem(i);
+                if (s.is(Items.TOTEM_OF_UNDYING)) totems += s.getCount();
+            }
+            y = zeile(g, mc, y, "Totems: " + totems, totems == 0 ? ROT : WEISS);
+        }
+        if (e.ruestung) {
+            EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+            String[] namen = {"Helm", "Brustplatte", "Hose", "Schuhe"};
+            for (int i = 0; i < slots.length; i++) {
+                y = warnung(g, mc, y, namen[i], p.getItemBySlot(slots[i]));
             }
         }
+        if (e.werkzeug) y = warnung(g, mc, y, "Item in der Hand", p.getMainHandItem());
+        if (e.todos) {
+            for (String t : e.aufgaben) y = zeile(g, mc, y, "- " + t, WEISS);
+        }
+        if (!e.wegpunkte) return;
 
         String hier = ort(mc);
         for (Wegpunkte.Punkt w : wegpunkte.alle()) {
